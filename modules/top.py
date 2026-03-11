@@ -695,6 +695,82 @@ def _read_mod_detail(name):
     return lines
 
 
+# ── sysfs Browser ────────────────────────────────────────────────────
+
+_SYSFS_PRESETS = [
+    ("/sys/bus/",        "PCI, USB, platform, i2c buses and their devices"),
+    ("/sys/class/",      "Device classes: net, block, input, drm, ..."),
+    ("/sys/devices/",    "Full device tree by physical topology"),
+    ("/sys/kernel/",     "Kernel tunables: mm, slab, debug, tracing"),
+    ("/sys/module/",     "Loaded module parameters and state"),
+    ("/sys/fs/",         "Filesystem settings: cgroup, ext4, xfs, ..."),
+    ("/sys/power/",      "Power management: suspend/hibernate states"),
+    ("/sys/bus/pci/",    "PCI bus devices and drivers"),
+    ("/sys/bus/usb/",    "USB bus devices and drivers"),
+    ("/sys/firmware/",   "Firmware interfaces: ACPI, EFI, DMI"),
+]
+
+
+def _parse_sysfs_dir(path):
+    """Return sorted list of dicts for entries in a sysfs directory."""
+    try:
+        names = sorted(os.listdir(path))
+    except PermissionError:
+        return [{"name": "(permission denied)", "kind": "error", "target": ""}]
+    except OSError as e:
+        return [{"name": f"({e})", "kind": "error", "target": ""}]
+
+    entries = []
+    for name in names:
+        full = os.path.join(path, name)
+        target = ""
+        try:
+            if os.path.islink(full):
+                kind = "link"
+                try:
+                    target = os.readlink(full)
+                except OSError:
+                    target = "?"
+            elif os.path.isdir(full):
+                kind = "dir"
+            else:
+                kind = "file"
+        except OSError:
+            kind = "file"
+        entries.append({"name": name, "kind": kind, "target": target})
+    return entries
+
+
+def _read_sysfs_file(path):
+    """Read a sysfs file and return lines. Handles binary and permission errors."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(8192)
+    except PermissionError:
+        return ["(permission denied — write-only or requires root)"]
+    except OSError as e:
+        return [f"({e})"]
+
+    # Detect binary: null bytes or >30% high bytes
+    non_text = sum(1 for b in raw if b == 0 or b > 127)
+    if non_text > len(raw) * 0.3:
+        return [f"(binary, {len(raw)} bytes)"]
+
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    return lines if lines else ["(empty)"]
+
+
+def _sysfs_entry_label(entry):
+    """Format a sysfs entry for display."""
+    name = entry["name"]
+    kind = entry["kind"]
+    if kind == "dir":
+        return f"{name}/"
+    if kind == "link":
+        return f"{name} -> {entry['target']}"
+    return name
+
+
 # ── Data Collector ───────────────────────────────────────────────────
 
 class SystemStats:
@@ -734,22 +810,26 @@ class SystemStats:
         mem = _parse_meminfo()
         self._mem_total_kb = mem.get("MemTotal", 1) or 1
 
-        # Disk rates (bytes/s)
+        # Disk rates (bytes/s) — zero on first sample so devices always appear
         disk_raw = _parse_diskstats()
         disk_rates = {}
-        if self._prev_disk:
-            for dev, (r, w) in disk_raw.items():
+        for dev, (r, w) in disk_raw.items():
+            if self._prev_disk:
                 pr, pw = self._prev_disk.get(dev, (r, w))
                 disk_rates[dev] = ((r - pr) * 512 / dt, (w - pw) * 512 / dt)
+            else:
+                disk_rates[dev] = (0.0, 0.0)
         self._prev_disk = disk_raw
 
-        # Network rates (bytes/s)
+        # Network rates (bytes/s) — zero on first sample so interfaces always appear
         net_raw = _parse_net_dev()
         net_rates = {}
-        if self._prev_net:
-            for iface, (rx, tx) in net_raw.items():
+        for iface, (rx, tx) in net_raw.items():
+            if self._prev_net:
                 prx, ptx = self._prev_net.get(iface, (rx, tx))
                 net_rates[iface] = ((rx - prx) / dt, (tx - ptx) / dt)
+            else:
+                net_rates[iface] = (0.0, 0.0)
         self._prev_net = net_raw
 
         # vmstat rates
@@ -790,9 +870,9 @@ class SystemStats:
 
 # ── TUI Renderer ─────────────────────────────────────────────────────
 
-LOWER_PANELS = ["dmesg", "io", "net", "irq", "dkms", "pci"]
+LOWER_PANELS = ["dmesg", "io", "net", "irq", "dkms", "pci", "sysfs"]
 LOWER_LABELS  = {"dmesg": "dmesg", "io": "I/O", "net": "Net", "irq": "IRQ",
-                 "dkms": "DKMS", "pci": "PCI"}
+                 "dkms": "DKMS", "pci": "PCI", "sysfs": "sysfs"}
 SORT_KEYS     = ["cpu", "mem", "pid", "name"]
 
 
@@ -813,6 +893,13 @@ class TopUI:
         self._mod_ts      = 0.0
         self._dkms_cache  = []
         self._dkms_ts     = 0.0
+        self._sysfs_path           = "/sys"
+        self._sysfs_entries        = []   # cached dir listing for current path
+        self._sysfs_cursor         = 0
+        self._sysfs_scroll         = 0
+        self._sysfs_content        = []   # right pane lines (file or dir preview)
+        self._sysfs_content_scroll = 0
+        self._sysfs_preset_cursor  = 0   # cursor in lower-panel preset list
         self._pci_cache      = []
         self._pci_tree_flat  = []     # [(prefix_str, device_dict), ...] — tree order
         self._pci_ts         = 0.0
@@ -820,7 +907,7 @@ class TopUI:
         self._pci_scroll     = 0      # scroll offset for pci lists
         self._pci_tree_mode  = False  # toggle: flat list vs tree view
         self._pci_detail_cache = {}   # slot -> detail lines
-        self._mode         = "normal"  # "normal" | "proc_detail" | "mod_detail" | "pci_detail"
+        self._mode         = "normal"  # "normal"|"proc_detail"|"mod_detail"|"pci_detail"|"sysfs_view"
         self._focus        = "left"    # "left" | "right" | "lower"
         self._lower_scroll = {}        # panel_name -> scroll offset
         self._lower_height = 10        # updated each render, used for page up/down
@@ -925,10 +1012,50 @@ class TopUI:
                     self._h_scroll = 0
                     self._focus = "left"
                     self._render()
+                elif self._focus == "lower" and self.lower_panel == "sysfs":
+                    path, _ = _SYSFS_PRESETS[self._sysfs_preset_cursor]
+                    self._sysfs_cd(path)
+                    self._mode = "sysfs_view"
+                    self._detail_scroll = 0
+                    self._focus = "left"
+                    self._render()
+                elif self._mode == "sysfs_view" and self._focus == "left":
+                    # Enter on a dir: cd into it. Enter on a file: focus right pane
+                    entries = self._sysfs_entries
+                    if entries:
+                        idx   = max(0, min(len(entries) - 1, self._sysfs_cursor))
+                        entry = entries[idx]
+                        full  = os.path.join(self._sysfs_path, entry["name"])
+                        if entry["kind"] == "dir":
+                            self._sysfs_cd(full)
+                        elif entry["kind"] == "link":
+                            target = os.path.join(self._sysfs_path, entry["target"])
+                            if os.path.isdir(target):
+                                self._sysfs_cd(target)
+                            else:
+                                self._focus = "right"
+                                self._detail_scroll = 0
+                        else:
+                            self._focus = "right"
+                            self._detail_scroll = 0
+                    self._render()
 
             # ── Left/right arrows ────────────────────────────────────
             elif key == curses.KEY_RIGHT:
-                if self._focus == "lower":
+                if self._mode == "sysfs_view" and self._focus == "left":
+                    # → same as Enter in sysfs (descend into dir)
+                    entries = self._sysfs_entries
+                    if entries:
+                        idx   = max(0, min(len(entries) - 1, self._sysfs_cursor))
+                        entry = entries[idx]
+                        full  = os.path.join(self._sysfs_path, entry["name"])
+                        if entry["kind"] == "dir":
+                            self._sysfs_cd(full)
+                        elif entry["kind"] == "link":
+                            target = os.path.join(self._sysfs_path, entry["target"])
+                            if os.path.isdir(target):
+                                self._sysfs_cd(target)
+                elif self._focus == "lower":
                     idx = LOWER_PANELS.index(self.lower_panel)
                     self.lower_panel = LOWER_PANELS[(idx + 1) % len(LOWER_PANELS)]
                 elif (self._focus == "right" and self._mode in ("proc_detail", "pci_detail")) or \
@@ -937,7 +1064,14 @@ class TopUI:
                 self._render()
 
             elif key == curses.KEY_LEFT:
-                if self._focus == "lower":
+                if self._mode == "sysfs_view" and self._focus == "left":
+                    # ← go up one directory level
+                    parent = os.path.dirname(self._sysfs_path.rstrip("/"))
+                    if parent and parent != self._sysfs_path and parent.startswith("/sys"):
+                        self._sysfs_cd(parent)
+                    elif self._sysfs_path != "/sys":
+                        self._sysfs_cd("/sys")
+                elif self._focus == "lower":
                     idx = LOWER_PANELS.index(self.lower_panel)
                     self.lower_panel = LOWER_PANELS[(idx - 1) % len(LOWER_PANELS)]
                 elif (self._focus == "right" and self._mode in ("proc_detail", "pci_detail")) or \
@@ -981,6 +1115,15 @@ class TopUI:
                 self.lower_panel = "dkms";  self._focus = "lower"; self._render()
             elif key == ord("w"):
                 self.lower_panel = "pci";   self._focus = "lower"; self._render()
+            elif key == ord("s"):
+                self.lower_panel = "sysfs"; self._focus = "lower"; self._render()
+            elif key == ord("r") and self._focus == "lower" and self.lower_panel == "sysfs":
+                # Resume: jump straight into sysfs_view at last path
+                self._sysfs_cd(self._sysfs_path)
+                self._mode = "sysfs_view"
+                self._detail_scroll = 0
+                self._focus = "left"
+                self._render()
             elif key == ord("t") and self.lower_panel == "pci" or \
                  key == ord("t") and self._mode == "pci_detail":
                 self._pci_tree_mode = not self._pci_tree_mode
@@ -1018,6 +1161,7 @@ class TopUI:
         ("x",             "DKMS — DKMS module build/install status"),
         ("w",             "PCI — device list; Enter to drill into detail"),
         ("t",             "PCI — toggle tree / flat list view"),
+        ("s",             "sysfs — browse /sys tree; Enter/→ descend, ← parent dir"),
     ]
 
     def _draw_help_overlay(self):
@@ -1084,8 +1228,7 @@ class TopUI:
         self.stdscr.erase()
 
         y = self._draw_header(0, w)
-        y = self._draw_cpu(y, w)
-        y = self._draw_mem(y, w)
+        y = self._draw_stats_header(y, w)
 
         # Divider
         self._hline(y, w); y += 1
@@ -1118,6 +1261,11 @@ class TopUI:
             for row in range(split_y, split_y + proc_h):
                 self._addstr(row, left_w, "│", sep_attr)
             self._draw_pci_detail_pane(split_y, left_w + 1, right_w, proc_h)
+        elif self._mode == "sysfs_view":
+            self._draw_sysfs_list(split_y, 0, left_w, proc_h)
+            for row in range(split_y, split_y + proc_h):
+                self._addstr(row, left_w, "│", sep_attr)
+            self._draw_sysfs_content_pane(split_y, left_w + 1, right_w, proc_h)
         else:  # normal
             self._draw_procs(split_y, left_w, proc_h)
             for row in range(split_y, split_y + proc_h):
@@ -1154,14 +1302,12 @@ class TopUI:
         cpu_dict = d.get("cpu", {})
         n_cores = len([k for k in cpu_dict if k != "cpu"])
 
-        title = (f" krowbar top  {hostname}  kernel:{kernel}"
-                 f"  up:{uptime}  load:{load[0]} {load[1]} {load[2]}"
-                 f"  cpus:{n_cores} ")
+        title = f" krowbar top  {hostname}  kernel:{kernel}  cpus:{n_cores} "
         self._addstr(y, 0, title[:w - 1].ljust(w - 1),
                      curses.color_pair(1) | curses.A_BOLD | curses.A_REVERSE)
         return y + 1
 
-    # ── CPU section ─────────────────────────────────────────────────
+    # ── CPU / MEM / NET / DISK split header ─────────────────────────
 
     def _cpu_attr(self, pct):
         if pct >= 80:
@@ -1170,7 +1316,8 @@ class TopUI:
             return curses.color_pair(3)
         return curses.color_pair(2)
 
-    def _draw_cpu(self, y, w):
+    def _build_cpu_lines(self, left_w):
+        """Return list of (text, attr) for the CPU section, clipped to left_w."""
         cpu = self.data.get("cpu", {})
         agg = cpu.get("cpu", 0.0)
         cores = sorted(
@@ -1179,42 +1326,41 @@ class TopUI:
         )
         n = len(cores)
         if n == 0:
-            return y
+            return []
 
-        # Aggregate bar
-        bar_w = max(10, w - 22)
-        bar = _bar(agg, bar_w)
-        self._addstr(y, 0, f" CPU all  [{bar}] {agg:5.1f}%"[:w - 1],
-                     self._cpu_attr(agg))
-        y += 1
+        load   = self.data.get("loadavg", ("?", "?", "?"))
+        uptime = _format_uptime(self.data.get("uptime", 0))
 
-        # Per-core compact grid: "  0:████ 81%  " ≈ 15 chars each
-        core_w  = 15
-        per_row = max(1, (w - 1) // core_w)
-        max_rows = 4
-        shown   = min(n, per_row * max_rows)
-        hidden  = n - shown
+        lines = []
+        agg_txt = (f" CPU  {agg:5.1f}%"
+                   f"  load:{load[0]} {load[1]} {load[2]}"
+                   f"  up:{uptime}  {n} cores")
+        lines.append((agg_txt[:left_w], self._cpu_attr(agg)))
 
-        for i in range(0, shown, per_row):
-            row = cores[i:i + per_row]
-            x = 0
-            for name, pct in row:
-                num = name[3:]
-                chunk = f"  {int(num):>3}:{_bar(pct, 4)}{pct:4.0f}%"
-                self._addstr(y, x, chunk, self._cpu_attr(pct))
-                x += len(chunk)
-            y += 1
+        if n <= 32:
+            cell_w  = 9
+            per_row = max(1, (left_w - 1) // cell_w)
+            for i in range(0, n, per_row):
+                parts = []
+                for name, pct in cores[i:i + per_row]:
+                    parts.append((f"  {int(name[3:]):>3}:{pct:3.0f}%", self._cpu_attr(pct)))
+                lines.append(parts)   # list of (chunk, attr) → drawn per-cell
+        else:
+            label_w = 6
+            cell_w  = 4
+            per_row = max(1, (left_w - label_w) // cell_w)
+            for row_start in range(0, n, per_row):
+                row_cores = cores[row_start:row_start + per_row]
+                label = f"  {row_start:>3}: "
+                parts = [(label, curses.color_pair(5) | curses.A_DIM)]
+                for name, pct in row_cores:
+                    parts.append((f"{pct:3.0f} ", self._cpu_attr(pct)))
+                lines.append(parts)
 
-        if hidden > 0:
-            self._addstr(y, 2, f"... and {hidden} more cores",
-                         curses.color_pair(5) | curses.A_DIM)
-            y += 1
+        return lines
 
-        return y
-
-    # ── Memory section ──────────────────────────────────────────────
-
-    def _draw_mem(self, y, w):
+    def _build_mem_lines(self, left_w):
+        """Return list of (text, attr) for the MEM section, clipped to left_w."""
         mem = self.data.get("mem", {})
         total    = mem.get("MemTotal",     0)
         avail    = mem.get("MemAvailable", 0)
@@ -1226,37 +1372,127 @@ class TopUI:
         sw_used  = sw_total - sw_free
         slab     = mem.get("Slab",        0)
         vmalloc  = mem.get("VmallocUsed", 0)
-
+        vm       = self.data.get("vm", {})
         kb = lambda k: k * 1024
-        bar_w = max(10, w - 48)
         mem_pct = (used / total * 100) if total else 0.0
 
-        mem_line = (f" MEM  [{_bar(mem_pct, bar_w)}] {_fmt(kb(used))}/{_fmt(kb(total))}"
-                    f"  avail:{_fmt(kb(avail))}  buf:{_fmt(kb(buffers))}"
-                    f"  cache:{_fmt(kb(cached))}")
-        self._addstr(y, 0, mem_line[:w - 1], self._cpu_attr(mem_pct))
-        y += 1
+        lines = []
+        mem_txt = (f" MEM  {_fmt(kb(used))}/{_fmt(kb(total))}  {mem_pct:.1f}%"
+                   f"  avail:{_fmt(kb(avail))}  buf:{_fmt(kb(buffers))}"
+                   f"  cache:{_fmt(kb(cached))}  slab:{_fmt(kb(slab))}")
+        lines.append((mem_txt[:left_w], self._cpu_attr(mem_pct)))
 
         if sw_total > 0:
             sw_pct = (sw_used / sw_total * 100) if sw_total else 0.0
-            sw_line = (f" SWP  [{_bar(sw_pct, bar_w)}] {_fmt(kb(sw_used))}/{_fmt(kb(sw_total))}"
-                       f"  slab:{_fmt(kb(slab))}  vmalloc:{_fmt(kb(vmalloc))}")
-            self._addstr(y, 0, sw_line[:w - 1], self._cpu_attr(sw_pct))
-            y += 1
-
-        # vmstat rates
-        vm = self.data.get("vm", {})
-        if vm:
+            sw_txt = (f" SWP  {_fmt(kb(sw_used))}/{_fmt(kb(sw_total))}  {sw_pct:.1f}%"
+                      f"  vmalloc:{_fmt(kb(vmalloc))}")
+            if vm:
+                sw_txt += (f"  pgflt:{vm.get('pgfault', 0):.0f}/s"
+                           f"  majflt:{vm.get('pgmajfault', 0):.0f}/s"
+                           f"  swapin:{vm.get('pswpin', 0):.0f}/s"
+                           f"  swapout:{vm.get('pswpout', 0):.0f}/s")
+            lines.append((sw_txt[:left_w], self._cpu_attr(sw_pct)))
+        elif vm:
             pgf  = vm.get("pgfault",    0.0)
             pgmf = vm.get("pgmajfault", 0.0)
-            psi  = vm.get("pswpin",     0.0)
-            pso  = vm.get("pswpout",    0.0)
-            vm_line = (f" vmstat  pgfault:{pgf:.0f}/s"
-                       f"  majfault:{pgmf:.0f}/s"
-                       f"  swapin:{psi:.0f}/s  swapout:{pso:.0f}/s")
-            self._addstr(y, 0, vm_line[:w - 1], curses.color_pair(5) | curses.A_DIM)
-            y += 1
+            vm_txt = (f" vm  pgflt:{pgf:.0f}/s  majflt:{pgmf:.0f}/s"
+                      f"  vmalloc:{_fmt(kb(vmalloc))}")
+            lines.append((vm_txt[:left_w], curses.color_pair(5) | curses.A_DIM))
 
+        return lines
+
+    def _build_net_lines(self, right_w):
+        """Return list of (text, attr) for the network panel, clipped to right_w."""
+        net = self.data.get("net", {})
+        if not net:
+            return [(" net  (no interfaces)", curses.color_pair(5) | curses.A_DIM)]
+        lines = []
+        ifaces = sorted(net.keys())
+        label_done = False
+        for iface in ifaces:
+            rx, tx = net[iface]
+            prefix = " net " if not label_done else "     "
+            label_done = True
+            txt = f"{prefix} {iface:<12} rx:{_fmt(rx):>7}/s  tx:{_fmt(tx):>7}/s"
+            # Color by aggregate throughput
+            total_bps = rx + tx
+            if total_bps > 500 * 1024 * 1024:
+                attr = curses.color_pair(4)
+            elif total_bps > 50 * 1024 * 1024:
+                attr = curses.color_pair(3)
+            else:
+                attr = curses.color_pair(2)
+            lines.append((txt[:right_w - 1], attr))
+        return lines
+
+    def _build_disk_lines(self, right_w):
+        """Return list of (text, attr) for disk I/O panel, clipped to right_w."""
+        disk = self.data.get("disk", {})
+        if not disk:
+            return [(" dsk  (no devices)", curses.color_pair(5) | curses.A_DIM)]
+        lines = []
+        devs = sorted(disk.keys())
+        label_done = False
+        for dev in devs:
+            rd, wr = disk[dev]
+            prefix = " dsk " if not label_done else "     "
+            label_done = True
+            txt = f"{prefix} {dev:<12} rd:{_fmt(rd):>7}/s  wr:{_fmt(wr):>7}/s"
+            total_bps = rd + wr
+            if total_bps > 200 * 1024 * 1024:
+                attr = curses.color_pair(4)
+            elif total_bps > 20 * 1024 * 1024:
+                attr = curses.color_pair(3)
+            else:
+                attr = curses.color_pair(2)
+            lines.append((txt[:right_w - 1], attr))
+        return lines
+
+    def _draw_stats_header(self, y, w):
+        """Draw CPU+NET (top block) and MEM+DISK (bottom block) side by side."""
+        # Split: left ~58%, separator, right ~42%
+        left_w  = max(40, w * 58 // 100)
+        right_w = w - left_w - 1
+        sep_attr = curses.color_pair(5) | curses.A_DIM
+
+        cpu_lines  = self._build_cpu_lines(left_w)
+        net_lines  = self._build_net_lines(right_w)
+        mem_lines  = self._build_mem_lines(left_w)
+        disk_lines = self._build_disk_lines(right_w)
+
+        def draw_block(left_lines, right_lines, start_y):
+            rows = max(len(left_lines), len(right_lines))
+            for i in range(rows):
+                row = start_y + i
+                # Left cell
+                if i < len(left_lines):
+                    entry = left_lines[i]
+                    if isinstance(entry, list):
+                        # Per-core multi-color row
+                        x = 0
+                        for chunk, attr in entry:
+                            if x >= left_w:
+                                break
+                            self._addstr(row, x, chunk[:left_w - x], attr)
+                            x += len(chunk)
+                        # Pad remainder so separator is clean
+                        if x < left_w:
+                            self._addstr(row, x, " " * (left_w - x))
+                    else:
+                        txt, attr = entry
+                        self._addstr(row, 0, txt.ljust(left_w)[:left_w], attr)
+                else:
+                    self._addstr(row, 0, " " * left_w)
+                # Separator
+                self._addstr(row, left_w, "│", sep_attr)
+                # Right cell
+                if i < len(right_lines):
+                    txt, attr = right_lines[i]
+                    self._addstr(row, left_w + 1, txt[:right_w - 1], attr)
+            return start_y + rows
+
+        y = draw_block(cpu_lines, net_lines, y)
+        y = draw_block(mem_lines, disk_lines, y)
         return y
 
     # ── Process list ────────────────────────────────────────────────
@@ -1577,6 +1813,148 @@ class TopUI:
                          f"  Enter:drill-down",
                          curses.color_pair(5) | curses.A_DIM)
 
+    # ── sysfs browser panes ──────────────────────────────────────────
+
+    def _sysfs_cd(self, path):
+        """Change to a sysfs directory and reset cursor/content."""
+        self._sysfs_path    = path
+        self._sysfs_entries = _parse_sysfs_dir(path)
+        self._sysfs_cursor  = 0
+        self._sysfs_scroll  = 0
+        self._sysfs_content_scroll = 0
+        self._sysfs_load_content()
+
+    def _sysfs_load_content(self):
+        """Load right-pane content for the currently highlighted entry."""
+        entries = self._sysfs_entries
+        if not entries:
+            self._sysfs_content = []
+            return
+        idx = max(0, min(len(entries) - 1, self._sysfs_cursor))
+        entry = entries[idx]
+        kind  = entry["kind"]
+        full  = os.path.join(self._sysfs_path, entry["name"])
+
+        if kind == "error":
+            self._sysfs_content = [entry["name"]]
+        elif kind == "dir":
+            try:
+                sub = sorted(os.listdir(full))
+                self._sysfs_content = (
+                    [f"directory — {len(sub)} entries", ""]
+                    + [(_sysfs_entry_label({"name": n, "kind":
+                        "dir" if os.path.isdir(os.path.join(full, n)) else
+                        ("link" if os.path.islink(os.path.join(full, n)) else "file"),
+                        "target": (os.readlink(os.path.join(full, n))
+                                   if os.path.islink(os.path.join(full, n)) else "")}))
+                       for n in sub[:120]]
+                )
+            except OSError as e:
+                self._sysfs_content = [f"({e})"]
+        elif kind == "link":
+            target = entry["target"]
+            resolved = os.path.join(self._sysfs_path, target)
+            self._sysfs_content = [f"-> {target}", ""]
+            if os.path.isfile(resolved):
+                self._sysfs_content += _read_sysfs_file(resolved)
+            elif os.path.isdir(resolved):
+                try:
+                    sub = sorted(os.listdir(resolved))
+                    self._sysfs_content += [f"(directory — {len(sub)} entries)"]
+                except OSError:
+                    pass
+        else:  # file
+            self._sysfs_content = _read_sysfs_file(full)
+
+    def _draw_sysfs_list(self, y, x_off, pane_w, height):
+        """Left pane: current directory listing with cursor."""
+        h = self.stdscr.getmaxyx()[0]
+        focused = self._focus == "left"
+        # Header: show current path (truncated from left if too long)
+        path_disp = self._sysfs_path
+        if len(path_disp) > pane_w - 4:
+            path_disp = "..." + path_disp[-(pane_w - 7):]
+        hdr = f" {path_disp}"
+        hdr_attr = (curses.color_pair(1) | curses.A_BOLD | curses.A_REVERSE) if focused \
+                   else (curses.A_BOLD | curses.A_REVERSE)
+        self._addstr(y, x_off, hdr[:pane_w - 1].ljust(pane_w - 1), hdr_attr)
+        y += 1
+
+        entries = self._sysfs_entries
+        n = len(entries)
+        visible = height - 1
+        self._sysfs_cursor = max(0, min(n - 1, self._sysfs_cursor)) if n else 0
+        if self._sysfs_cursor < self._sysfs_scroll:
+            self._sysfs_scroll = self._sysfs_cursor
+        if self._sysfs_cursor >= self._sysfs_scroll + visible:
+            self._sysfs_scroll = self._sysfs_cursor - visible + 1
+
+        for idx, entry in enumerate(entries[self._sysfs_scroll:self._sysfs_scroll + visible]):
+            if y >= h - 3:
+                break
+            abs_idx = self._sysfs_scroll + idx
+            is_cur  = focused and abs_idx == self._sysfs_cursor
+            label   = _sysfs_entry_label(entry)
+            kind    = entry["kind"]
+            if kind == "dir":
+                attr = curses.color_pair(1) | curses.A_BOLD
+            elif kind == "link":
+                attr = curses.color_pair(6)
+            elif kind == "error":
+                attr = curses.color_pair(4)
+            else:
+                attr = 0
+            if is_cur:
+                attr = attr | curses.A_REVERSE
+            self._addstr(y, x_off, f" {label}"[:pane_w - 1], attr)
+            y += 1
+
+    def _draw_sysfs_content_pane(self, y, x_off, pane_w, height):
+        """Right pane: file contents or directory preview."""
+        focused = self._focus == "right"
+        entries = self._sysfs_entries
+        title = " (empty)"
+        if entries:
+            idx   = max(0, min(len(entries) - 1, self._sysfs_cursor))
+            entry = entries[idx]
+            title = f" {_sysfs_entry_label(entry)}"
+        title_attr = ((curses.color_pair(1) if focused else curses.color_pair(6))
+                      | curses.A_BOLD | curses.A_REVERSE)
+        self._addstr(y, x_off, title[:pane_w - 1].ljust(pane_w - 1), title_attr)
+        self._render_detail_lines(
+            self._sysfs_content, self._sysfs_content_scroll,
+            y + 1, x_off, pane_w, height - 1, focused)
+        # Wire detail_scroll to sysfs_content_scroll when focused
+        if focused:
+            self._sysfs_content_scroll = self._detail_scroll
+
+    # ── sysfs lower-panel preset list ───────────────────────────────
+
+    def _draw_sysfs_panel(self, y, h, w):
+        """Lower panel: preset entry points with cursor."""
+        focused = self._focus == "lower"
+        hdr = f" sysfs browser — select a starting path (Enter to open, or resume: {self._sysfs_path})"
+        hdr_attr = (curses.color_pair(1) | curses.A_BOLD | curses.A_REVERSE) if focused \
+                   else (curses.A_BOLD | curses.A_REVERSE)
+        self._addstr(y, 0, hdr[:w - 1].ljust(w - 1), hdr_attr)
+        y += 1
+
+        n = len(_SYSFS_PRESETS)
+        self._sysfs_preset_cursor = max(0, min(n - 1, self._sysfs_preset_cursor))
+
+        for i, (path, desc) in enumerate(_SYSFS_PRESETS):
+            if y >= h - 2:
+                break
+            is_cur = focused and i == self._sysfs_preset_cursor
+            attr   = curses.A_REVERSE if is_cur else 0
+            line   = f" {path:<24}  {desc}"
+            self._addstr(y, 0, line[:w - 1], attr)
+            y += 1
+
+        if focused:
+            self._addstr(y, 2, "Enter:open  r:resume last path",
+                         curses.color_pair(5) | curses.A_DIM)
+
     def _do_scroll(self, delta):
         """Route scroll/cursor movement based on current mode and focus."""
         f, m = self._focus, self._mode
@@ -1588,14 +1966,23 @@ class TopUI:
         if f == "lower":
             if self.lower_panel == "pci":
                 self._pci_cursor = max(0, min(n_pci, self._pci_cursor + delta))
+            elif self.lower_panel == "sysfs":
+                n_pre = max(0, len(_SYSFS_PRESETS) - 1)
+                self._sysfs_preset_cursor = max(0, min(n_pre, self._sysfs_preset_cursor + delta))
             else:
                 p = self.lower_panel
                 self._lower_scroll[p] = max(0, self._lower_scroll.get(p, 0) + delta)
         elif f == "left":
             if m == "mod_detail":
                 self._detail_scroll = max(0, self._detail_scroll + delta)
-            elif m == "pci_detail" and f == "left":
+            elif m == "pci_detail":
                 self._pci_cursor = max(0, min(n_pci, self._pci_cursor + delta))
+            elif m == "sysfs_view":
+                n_ent = max(0, len(self._sysfs_entries) - 1)
+                self._sysfs_cursor = max(0, min(n_ent, self._sysfs_cursor + delta))
+                self._sysfs_load_content()
+                self._detail_scroll = 0
+                self._sysfs_content_scroll = 0
             else:
                 # Move proc cursor (normal or proc_detail)
                 self._proc_cursor = max(0, min(n_procs - 1, self._proc_cursor + delta))
@@ -1605,6 +1992,9 @@ class TopUI:
         elif f == "right":
             if m in ("proc_detail", "pci_detail"):
                 self._detail_scroll = max(0, self._detail_scroll + delta)
+            elif m == "sysfs_view":
+                self._detail_scroll = max(0, self._detail_scroll + delta)
+                self._sysfs_content_scroll = self._detail_scroll
             else:
                 # Move mod cursor (normal or mod_detail)
                 self._mod_cursor = max(0, min(n_mods, self._mod_cursor + delta))
@@ -1754,6 +2144,9 @@ class TopUI:
         elif panel == "pci":
             self._draw_pci_panel(y, h, w)
 
+        elif panel == "sysfs":
+            self._draw_sysfs_panel(y, h, w)
+
     # ── Footer ──────────────────────────────────────────────────────
 
     def _draw_footer(self, h, w):
@@ -1765,7 +2158,7 @@ class TopUI:
         footer = (f" [Tab] focus:{self._focus}→{next_focus[self._focus]}"
                   f"{mode_hint}"
                   f"   sort:[c]pu [m]em [p]id [n]ame"
-                  f"   [d]mesg [i]o n[e]t [r]rq d[x]ms [w]pci [t]ree   [h]elp [q]uit ")
+                  f"   [d]mesg [i]o n[e]t [r]rq d[x]ms [w]pci [t]ree [s]ysfs   [h]elp [q]uit ")
         self._addstr(h - 1, 0, footer[:w - 1].ljust(w - 1),
                      curses.A_REVERSE)
 

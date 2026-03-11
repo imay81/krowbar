@@ -44,7 +44,7 @@ MAIN_MENU = [
     {
         "label": "System Top",
         "key": "o",
-        "desc": "Real-time system diagnostics: CPU, memory, processes, I/O, dmesg",
+        "desc": "Real-time system diagnostics: CPU, memory, processes, I/O, dmesg, PCI, modules",
         "command": "top",
     },
     {
