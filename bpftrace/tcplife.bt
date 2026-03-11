@@ -1,0 +1,42 @@
+// TCP session lifetimes with details
+
+#include <net/sock.h>
+
+BEGIN
+{
+    printf("%-6s %-16s %-20s %-20s %8s %8s %s\n",
+           "PID", "COMM", "LOCAL", "REMOTE", "TX_KB", "RX_KB", "MS");
+}
+
+kprobe:tcp_set_state
+{
+    $sk = (struct sock *)arg0;
+    $newstate = arg1;
+
+    if ($newstate == 1)  // TCP_ESTABLISHED
+    {
+        @birth[$sk] = nsecs;
+        @skpid[$sk] = pid;
+        @skcomm[$sk] = comm;
+    }
+
+    if ($newstate > 6 && @birth[$sk])  // closing states
+    {
+        $dur = (nsecs - @birth[$sk]) / 1000000;
+        $lport = $sk->__sk_common.skc_num;
+        $dport = $sk->__sk_common.skc_dport;
+        $dport = ($dport >> 8) | (($dport << 8) & 0xff00);
+
+        printf("%-6d %-16s %-20s %-20s %8d %8d %d\n",
+               @skpid[$sk], @skcomm[$sk],
+               ntop($sk->__sk_common.skc_rcv_saddr),
+               ntop($sk->__sk_common.skc_daddr),
+               $sk->sk_wmem_queued / 1024,
+               $sk->sk_backlog.len / 1024,
+               $dur);
+
+        delete(@birth[$sk]);
+        delete(@skpid[$sk]);
+        delete(@skcomm[$sk]);
+    }
+}

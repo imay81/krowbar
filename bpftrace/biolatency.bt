@@ -1,0 +1,15 @@
+// Block I/O latency histogram
+
+tracepoint:block:block_rq_issue
+{
+    @start[args->dev, args->sector] = nsecs;
+}
+
+tracepoint:block:block_rq_complete
+/@start[args->dev, args->sector]/
+{
+    $dur = nsecs - @start[args->dev, args->sector];
+    @usec = hist($dur / 1000);
+    delete(@start[args->dev, args->sector]);
+}
+

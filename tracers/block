@@ -1,0 +1,17 @@
+# Block I/O layer — requests, merges, completions
+submit_bio*
+bio_endio
+blk_mq_submit_bio
+blk_mq_*_request
+blk_mq_dispatch_rq_list
+blk_mq_try_issue_directly
+blk_account_io_*
+blk_rq_init
+
+event:block:block_rq_issue
+event:block:block_rq_complete
+event:block:block_rq_insert
+event:block:block_bio_queue
+event:block:block_bio_complete
+event:block:block_plug
+event:block:block_unplug

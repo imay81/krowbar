@@ -1,0 +1,19 @@
+# Interrupt handling — hardirq, softirq, workqueues
+do_IRQ
+__do_softirq
+irq_enter*
+irq_exit*
+handle_irq_event*
+handle_edge_irq
+handle_level_irq
+tasklet_action*
+process_one_work
+worker_thread
+
+event:irq:irq_handler_entry
+event:irq:irq_handler_exit
+event:irq:softirq_entry
+event:irq:softirq_exit
+event:irq:softirq_raise
+event:workqueue:workqueue_execute_start
+event:workqueue:workqueue_execute_end

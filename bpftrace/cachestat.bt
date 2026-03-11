@@ -1,0 +1,14 @@
+// Page cache hit/miss statistics
+
+kprobe:add_to_page_cache_lru    { @misses++; }
+kprobe:mark_page_accessed       { @hits++; }
+kretprobe:mark_buffer_dirty     { @dirty++; }
+
+interval:s:1
+{
+    $total = @hits + @misses;
+    $ratio = $total > 0 ? @hits * 100 / $total : 0;
+    printf("hits: %-8d misses: %-8d dirty: %-8d hit%%: %d%%\n",
+           @hits, @misses, @dirty, $ratio);
+    @hits = 0; @misses = 0; @dirty = 0;
+}

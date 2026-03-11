@@ -1,0 +1,5 @@
+#!/bin/bash
+# Context switch analysis — voluntary and involuntary
+
+perf record -e sched:sched_switch -g -o perf.data $TARGET -- sleep $DURATION
+perf report --stdio --sort=comm,sym

@@ -1,0 +1,5 @@
+#!/bin/bash
+# CPU-cycle profiling — find where cycles are spent
+
+perf record -g -F 99 -o perf.data $TARGET -- sleep $DURATION
+perf report --stdio --sort=dso,sym

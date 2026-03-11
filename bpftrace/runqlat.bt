@@ -1,0 +1,23 @@
+// Scheduler run queue latency histogram
+
+tracepoint:sched:sched_wakeup,
+tracepoint:sched:sched_wakeup_new
+{
+    @qtime[args->pid] = nsecs;
+}
+
+tracepoint:sched:sched_switch
+{
+    if (args->prev_state == 0)  // TASK_RUNNING
+    {
+        @qtime[args->prev_pid] = nsecs;
+    }
+
+    if (@qtime[args->next_pid])
+    {
+        $ns = nsecs - @qtime[args->next_pid];
+        @usec = hist($ns / 1000);
+        delete(@qtime[args->next_pid]);
+    }
+}
+

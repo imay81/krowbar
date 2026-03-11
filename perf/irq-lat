@@ -1,0 +1,7 @@
+#!/bin/bash
+# IRQ and softirq latency analysis
+
+perf record -e irq:irq_handler_entry,irq:irq_handler_exit,\
+irq:softirq_entry,irq:softirq_exit \
+-g -o perf.data $TARGET -- sleep $DURATION
+perf report --stdio

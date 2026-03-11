@@ -1,0 +1,14 @@
+#!/bin/bash
+# CPU flamegraph — record and generate SVG
+
+perf record -g -F 99 -o perf.data $TARGET -- sleep $DURATION
+
+if [ -n "$FLAMEGRAPH_DIR" ]; then
+    perf script | \
+        $FLAMEGRAPH_DIR/stackcollapse-perf.pl | \
+        $FLAMEGRAPH_DIR/flamegraph.pl --title "krowbar flamegraph" > flamegraph.svg
+    echo "Flamegraph: $(realpath flamegraph.svg)"
+else
+    echo "FlameGraph tools not found — falling back to perf report"
+    perf report --stdio | head -60
+fi

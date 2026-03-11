@@ -1,0 +1,19 @@
+# Memory management — page faults, reclaim, allocation
+*handle_mm_fault*
+do_mmap
+do_munmap
+try_to_free_pages
+shrink_node
+shrink_lruvec
+page_cache_ra_unbounded
+*page_fault*
+__alloc_pages*
+__free_pages*
+compact_zone*
+
+event:kmem:mm_page_alloc
+event:kmem:mm_page_free
+event:vmscan:mm_vmscan_direct_reclaim_begin
+event:vmscan:mm_vmscan_direct_reclaim_end
+event:pagemap:mm_lru_insertion
+event:compaction:mm_compaction_begin

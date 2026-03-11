@@ -1,0 +1,5 @@
+#!/bin/bash
+# Lock contention profiling
+
+perf lock record -o perf.data $TARGET -- sleep $DURATION
+perf lock report

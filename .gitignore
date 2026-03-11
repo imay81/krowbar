@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*.pyo
+
+# perf artifacts
+perf.data
+perf.data.old
+*.log
+flamegraph.svg
+
+# krowbar runtime state (generated at runtime)
+~/.local/state/krowbar/
+
+# Editor / OS
+.DS_Store
+*.swp
+*.swo
+*~

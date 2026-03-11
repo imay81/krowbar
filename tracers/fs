@@ -1,0 +1,16 @@
+# Filesystem — VFS operations, reads, writes
+vfs_read
+vfs_write
+vfs_open
+do_sys_openat2
+vfs_stat
+vfs_getattr
+lookup_fast
+lookup_slow
+path_lookupat
+generic_file_*_iter
+ext4_file_*_iter
+
+event:filelock:locks_get_lock_context
+event:writeback:writeback_dirty_inode
+event:writeback:writeback_written

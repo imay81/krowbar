@@ -1,0 +1,15 @@
+# Network receive path — NAPI, softirq, stack
+*netif_receive_skb*
+napi_gro_receive*
+napi_complete_done
+net_rx_action
+ip_rcv*
+tcp_v4_rcv
+udp_rcv
+sk_filter_trim_cap
+sock_queue_rcv_skb
+
+event:net:netif_receive_skb
+event:net:napi_gro_receive_entry
+event:net:netif_rx
+event:napi:napi_poll

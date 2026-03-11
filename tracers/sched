@@ -1,0 +1,21 @@
+# Scheduler — context switches, wakeups, migration
+schedule
+__schedule
+try_to_wake_up
+wake_up_process
+select_task_rq_fair
+pick_next_task_fair
+enqueue_task_fair
+dequeue_task_fair
+set_next_entity
+put_prev_entity
+migration_cpu_stop
+check_preempt_*
+wakeup_preempt*
+
+event:sched:sched_switch
+event:sched:sched_wakeup
+event:sched:sched_wakeup_new
+event:sched:sched_migrate_task
+event:sched:sched_process_fork
+event:sched:sched_process_exit

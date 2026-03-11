@@ -1,0 +1,10 @@
+// Trace new process execution (exec calls)
+
+BEGIN { printf("%-8s %-6s %-6s %-16s %s\n", "TIME", "PID", "PPID", "COMM", "ARGS"); }
+
+tracepoint:syscalls:sys_enter_execve
+{
+    printf("%-8d %-6d %-6d %-16s %s\n",
+           elapsed / 1000000, pid, curtask->real_parent->tgid,
+           comm, str(args->filename));
+}

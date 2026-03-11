@@ -1,0 +1,6 @@
+// Count system calls by type
+
+tracepoint:raw_syscalls:sys_enter
+{
+    @syscall[args->id] = count();
+}

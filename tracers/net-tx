@@ -1,0 +1,14 @@
+# Network transmit path — socket to NIC
+*dev_queue_xmit*
+dev_hard_start_xmit
+ip_output
+ip_finish_output*
+tcp_transmit_skb
+tcp_write_xmit
+udp_send_skb
+__qdisc_run
+sch_direct_xmit
+
+event:net:net_dev_xmit
+event:net:net_dev_queue
+event:net:net_dev_start_xmit

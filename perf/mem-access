@@ -1,0 +1,7 @@
+#!/bin/bash
+# Memory access patterns — NUMA, TLB misses
+
+perf stat -e dTLB-load-misses,dTLB-loads,\
+dTLB-store-misses,dTLB-stores,\
+node-load-misses,node-loads \
+$TARGET sleep $DURATION

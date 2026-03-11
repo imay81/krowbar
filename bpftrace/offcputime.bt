@@ -1,0 +1,15 @@
+// Off-CPU time with kernel stacks
+
+tracepoint:sched:sched_switch
+{
+    @start[args->prev_pid] = nsecs;
+}
+
+tracepoint:sched:sched_switch
+/@start[args->next_pid]/
+{
+    $dur = nsecs - @start[args->next_pid];
+    @off[kstack, args->next_comm] = sum($dur);
+    delete(@start[args->next_pid]);
+}
+

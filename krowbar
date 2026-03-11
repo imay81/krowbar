@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""
+krowbar — Linux Kernel Debug Harness
+==========================================
+A unified debug environment manager for kernel engineers.
+
+Modules:
+  gdb    — QEMU/kgdb kernel debugging with automatic symbol resolution
+  trace  — ftrace function tracing with preset subsystem filters
+  bpf    — bpftrace scaffolding and libbpf program templates
+  perf   — perf profiling workflows and flamegraph generation
+  vm     — QEMU VM lifecycle management
+
+Usage:
+  krowbar [--interactive]          Launch TUI selector
+  krowbar gdb [options]            GDB kernel debug session
+  krowbar trace [subsystem]        ftrace subsystem tracing
+  krowbar bpf [template]           BPF tracing programs
+  krowbar perf [workflow]          perf profiling workflows
+  krowbar vm [action]              VM lifecycle management
+  krowbar install-deps [scope]     Install dependency packages
+  krowbar status                   Show current debug state
+  krowbar doctor [--fix]           Verify tool dependencies
+"""
+
+import argparse
+import sys
+import os
+import importlib
+
+# Ensure our module path is available
+KROWBAR_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, KROWBAR_DIR)
+
+
+def cmd_help():
+    from modules import C
+
+    def section(title):
+        print(f"\n{C.BCYN}{'─' * 60}{C.RST}")
+        print(f"  {C.BOLD}{title}{C.RST}")
+        print(f"{C.BCYN}{'─' * 60}{C.RST}")
+
+    def cmd(name, desc):
+        print(f"  {C.BBLU}{name:<40}{C.RST}{desc}")
+
+    def sub(name, desc):
+        print(f"    {C.BOLD}{name:<38}{C.RST}{C.DIM}{desc}{C.RST}")
+
+    def opt(flag, desc):
+        print(f"      {C.DIM}{flag:<36}{desc}{C.RST}")
+
+    print(f"\n{C.BOLD}krowbar{C.RST} — Linux Kernel Debug Harness")
+    print(f"  {C.DIM}Usage: krowbar <command> [options]{C.RST}")
+
+    section("VM Management")
+    cmd("vm debug", "Launch QEMU + GDB in a tmux split (recommended entry point)")
+    opt("--kernel PATH", "Kernel image (default: running kernel)")
+    opt("--rootfs PATH", "Root filesystem image (default: Noble cloud image)")
+    opt("--port N", "GDB stub port (default: 1234)")
+    opt("--memory SIZE", "VM memory (default: 2G)")
+    opt("--cpus N", "vCPU count (default: 2)")
+    cmd("vm launch", "Launch a QEMU debug VM")
+    opt("--gdb", "Enable GDB stub (VM starts frozen)")
+    opt("--yes", "Skip confirmation prompt")
+    cmd("vm fetch-rootfs", "Download Ubuntu Noble cloud image")
+    opt("--release NAME", "Ubuntu release: noble, jammy, focal (default: noble)")
+    cmd("vm list", "List running debug VMs")
+    cmd("vm stop [id]", "Stop a running VM")
+
+    section("GDB Debugging")
+    cmd("gdb", "Kernel debug session (QEMU/kgdb)")
+    opt("--wait", "Poll until GDB stub is up, then auto-connect")
+    opt("--port N", "GDB stub port (default: 1234)")
+    opt("--vmlinux PATH", "Path to vmlinux (auto-resolved if omitted)")
+    opt("--kgdb TTY", "Debug via kgdb on serial device")
+    cmd("gdb --pid PID", "Attach to a running user-mode process")
+    opt("--binary PATH", "Override binary path (default: /proc/<pid>/exe)")
+    cmd("gdb --core FILE", "Analyze a core dump")
+    opt("--binary PATH", "Binary that produced the core (required)")
+
+    section("Tracing")
+    cmd("trace [subsystem]", "ftrace function tracing")
+    opt("subsystem", "Preset: sched, net-rx, net-tx, block, mm, irq, fs")
+    opt("--graph", "Use function_graph tracer")
+    opt("--duration N", "Trace for N seconds (default: until Ctrl+C)")
+    opt("--output FILE", "Save trace to file")
+    opt("--list", "List available presets")
+    cmd("bpf [template]", "BPF tracing programs")
+    opt("template", "biolatency, tcplife, execsnoop, oomkill, ...")
+    opt("--custom FILE", "Run a custom bpftrace script")
+    opt("--scaffold NAME", "Generate a libbpf program skeleton")
+    opt("--list", "List available templates")
+
+    section("Profiling")
+    cmd("perf [workflow]", "perf profiling workflows")
+    opt("workflow", "cpu-hotspot, cache-miss, ctx-switch, irq-lat, flamegraph")
+    opt("--pid PID", "Target a specific process")
+    opt("--duration N", "Record for N seconds (default: 10)")
+    opt("--flamegraph", "Auto-generate flamegraph SVG")
+    opt("--list", "List available workflows")
+
+    section("Environment")
+    cmd("install-deps [scope]", "Install dependency packages")
+    opt("scope", "all, gdb, vm, trace, bpf, perf, dbgsym (default: all)")
+    opt("--dry-run", "Show what would be installed")
+    cmd("doctor [--fix]", "Verify tool dependencies, optionally fix missing ones")
+    cmd("status", "Show kernel, VM, GDB, and ftrace state")
+
+    section("Global Options")
+    cmd("-i / --interactive", "Launch TUI selector")
+    cmd("-v / -vv / -vvv", "Increase verbosity")
+    cmd("-c / --config PATH", "Config file (default: ~/.config/krowbar/config.yaml)")
+
+    print(f"\n  {C.DIM}Typical workflow:{C.RST}")
+    print(f"  {C.DIM}  sudo krowbar install-deps        # first time setup{C.RST}")
+    print(f"  {C.DIM}  sudo krowbar doctor               # verify environment{C.RST}")
+    print(f"  {C.DIM}  sudo krowbar vm debug             # start debug session{C.RST}")
+    print()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="krowbar",
+        description="Linux Kernel Debug Harness",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    parser.add_argument(
+        "-i", "--interactive",
+        action="store_true",
+        help="Launch interactive TUI mode",
+    )
+    parser.add_argument(
+        "-c", "--config",
+        default=os.path.expanduser("~/.config/krowbar/config.yaml"),
+        help="Path to configuration file",
+    )
+    parser.add_argument(
+        "-v", "--verbose",
+        action="count", default=0,
+        help="Increase verbosity (-v, -vv, -vvv)",
+    )
+
+    subparsers = parser.add_subparsers(dest="command")
+
+    # ── gdb subcommand ───────────────────────────────────────────────
+    gdb_parser = subparsers.add_parser("gdb", help="GDB kernel debug session")
+    gdb_grp = gdb_parser.add_mutually_exclusive_group()
+    gdb_grp.add_argument(
+        "--qemu", action="store_true", default=True,
+        help="Debug via QEMU GDB stub (default)",
+    )
+    gdb_grp.add_argument(
+        "--kgdb", metavar="TTY",
+        help="Debug via kgdb on serial device (e.g. /dev/ttyS0)",
+    )
+    gdb_parser.add_argument(
+        "--kernel", metavar="VERSION",
+        help="Kernel version to debug (default: running kernel)",
+    )
+    gdb_parser.add_argument(
+        "--vmlinux", metavar="PATH",
+        help="Path to vmlinux with debug symbols (auto-resolved if omitted)",
+    )
+    gdb_parser.add_argument(
+        "--port", type=int, default=1234,
+        help="GDB remote port (default: 1234)",
+    )
+    gdb_parser.add_argument(
+        "--lx-scripts", action="store_true", default=True,
+        help="Load kernel GDB helper scripts (lx-dmesg, lx-ps, etc.)",
+    )
+    gdb_parser.add_argument(
+        "--wait", action="store_true",
+        help="Wait for GDB stub to become available before connecting",
+    )
+    gdb_parser.add_argument(
+        "--pid", type=int, metavar="PID",
+        help="Attach to a running user-mode process by PID",
+    )
+    gdb_parser.add_argument(
+        "--core", metavar="FILE",
+        help="Analyze a core dump file (use with --binary)",
+    )
+    gdb_parser.add_argument(
+        "--binary", metavar="FILE",
+        help="Path to the binary (auto-detected from /proc/<pid>/exe if --pid given)",
+    )
+
+    # ── trace subcommand ─────────────────────────────────────────────
+    trace_parser = subparsers.add_parser("trace", help="ftrace subsystem tracing")
+    trace_parser.add_argument(
+        "subsystem", nargs="?", default=None,
+        help="Subsystem preset (sched, net-rx, net-tx, block, mm, irq, fs)",
+    )
+    trace_parser.add_argument(
+        "--list", action="store_true",
+        help="List available trace presets",
+    )
+    trace_parser.add_argument(
+        "--function", "-f", metavar="FUNC",
+        action="append", default=[],
+        help="Additional function(s) to trace",
+    )
+    trace_parser.add_argument(
+        "--graph", action="store_true",
+        help="Use function_graph tracer instead of function tracer",
+    )
+    trace_parser.add_argument(
+        "--duration", "-d", type=int, default=0,
+        help="Trace duration in seconds (0 = until Ctrl+C)",
+    )
+    trace_parser.add_argument(
+        "--output", "-o", metavar="FILE",
+        help="Save trace output to file",
+    )
+
+    # ── bpf subcommand ───────────────────────────────────────────────
+    bpf_parser = subparsers.add_parser("bpf", help="BPF tracing programs")
+    bpf_parser.add_argument(
+        "template", nargs="?", default=None,
+        help="BPF template name (biolatency, tcplife, execsnoop, ...)",
+    )
+    bpf_parser.add_argument(
+        "--list", action="store_true",
+        help="List available BPF templates",
+    )
+    bpf_parser.add_argument(
+        "--custom", metavar="FILE",
+        help="Run a custom bpftrace script",
+    )
+    bpf_parser.add_argument(
+        "--scaffold", metavar="NAME",
+        help="Generate a libbpf-based program skeleton",
+    )
+
+    # ── perf subcommand ──────────────────────────────────────────────
+    perf_parser = subparsers.add_parser("perf", help="perf profiling workflows")
+    perf_parser.add_argument(
+        "workflow", nargs="?", default=None,
+        help="Workflow name (cpu-hotspot, cache-miss, ctx-switch, irq-lat, flamegraph)",
+    )
+    perf_parser.add_argument(
+        "--list", action="store_true",
+        help="List available perf workflows",
+    )
+    perf_parser.add_argument(
+        "--pid", type=int,
+        help="Target specific PID",
+    )
+    perf_parser.add_argument(
+        "--cpu", metavar="CPU_LIST",
+        help="Target specific CPUs (e.g. 0-3,8)",
+    )
+    perf_parser.add_argument(
+        "--duration", "-d", type=int, default=10,
+        help="Recording duration in seconds (default: 10)",
+    )
+    perf_parser.add_argument(
+        "--flamegraph", action="store_true",
+        help="Auto-generate flamegraph SVG after recording",
+    )
+    perf_parser.add_argument(
+        "--output", "-o", metavar="FILE",
+        help="Save output to file (also prints to terminal)",
+    )
+
+    # ── vm subcommand ────────────────────────────────────────────────
+    vm_parser = subparsers.add_parser("vm", help="QEMU VM lifecycle management")
+    vm_sub = vm_parser.add_subparsers(dest="vm_action")
+
+    vm_launch = vm_sub.add_parser("launch", help="Launch a debug VM")
+    vm_launch.add_argument("--kernel", metavar="BZIMAGE", help="Custom kernel image")
+    vm_launch.add_argument("--rootfs", metavar="IMG", help="Root filesystem image")
+    vm_launch.add_argument("--initrd", metavar="INITRD", help="Custom initrd")
+    vm_launch.add_argument("--append", metavar="ARGS", help="Extra kernel cmdline args")
+    vm_launch.add_argument("--cpus", type=int, default=2, help="vCPU count")
+    vm_launch.add_argument("--memory", default="2G", help="Memory size")
+    vm_launch.add_argument("--gdb", action="store_true", help="Enable GDB stub")
+    vm_launch.add_argument("--kgdb", action="store_true", help="Enable kgdb on serial")
+    vm_launch.add_argument("--profile", metavar="NAME", help="Use saved VM profile")
+    vm_launch.add_argument("--port", type=int, default=1234, help="GDB stub port (default: 1234)")
+    vm_launch.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+    vm_launch.add_argument("--password", default="ubuntu", help="ubuntu user password (default: ubuntu)")
+
+    vm_sub.add_parser("help", help="Detailed help and examples")
+    vm_sub.add_parser("edit", help="Edit QEMU config in $EDITOR (default: vim)")
+    vm_sub.add_parser("list", help="List running debug VMs")
+    vm_stop = vm_sub.add_parser("stop", help="Stop a debug VM")
+    vm_stop.add_argument("vm_id", nargs="?", help="VM ID to stop")
+    vm_sub.add_parser("status", help="Show VM status")
+
+    vm_fetch = vm_sub.add_parser("fetch-rootfs", help="Download Ubuntu cloud image rootfs")
+    vm_fetch.add_argument(
+        "--release", default="noble",
+        help="Ubuntu release codename (default: noble)",
+    )
+    vm_fetch.add_argument(
+        "--output", "-o", metavar="DIR",
+        default=os.path.expanduser("~/.local/state/krowbar"),
+        help="Output directory for downloaded image",
+    )
+
+    vm_debug_parser = vm_sub.add_parser(
+        "debug", help="Launch VM + GDB in split tmux panes",
+    )
+    vm_debug_parser.add_argument("--kernel", metavar="BZIMAGE", help="Kernel image")
+    vm_debug_parser.add_argument("--rootfs", metavar="IMG", help="Root filesystem image")
+    vm_debug_parser.add_argument("--initrd", metavar="INITRD", help="Custom initrd")
+    vm_debug_parser.add_argument("--append", metavar="ARGS", help="Extra kernel cmdline args")
+    vm_debug_parser.add_argument("--cpus", type=int, default=2, help="vCPU count")
+    vm_debug_parser.add_argument("--memory", default="2G", help="Memory size")
+    vm_debug_parser.add_argument("--port", type=int, default=1234, help="GDB stub port")
+    vm_debug_parser.add_argument("--password", default="ubuntu", help="ubuntu user password (default: ubuntu)")
+
+    # ── install-deps subcommand ──────────────────────────────────────
+    deps_parser = subparsers.add_parser(
+        "install-deps", help="Install dependency packages",
+    )
+    deps_parser.add_argument(
+        "scope", nargs="?", default="all",
+        help="What to install: all, gdb, trace, bpf, perf, vm, dbgsym (default: all)",
+    )
+    deps_parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Show what would be installed without installing",
+    )
+    deps_parser.add_argument(
+        "-y", "--yes", action="store_true",
+        help="Skip confirmation prompts",
+    )
+
+    # ── status / doctor / help / tui ────────────────────────────────
+    subparsers.add_parser("status", help="Show current debug state")
+    doc_parser = subparsers.add_parser("doctor", help="Verify tool dependencies")
+    subparsers.add_parser("help", help="Show detailed help")
+    subparsers.add_parser("tui", help="Launch interactive TUI selector")
+
+    # ── top subcommand ───────────────────────────────────────────────
+    top_parser = subparsers.add_parser("top", help="Real-time system diagnostics")
+    top_parser.add_argument(
+        "--interval", "-i", type=int, default=5, metavar="SEC",
+        help="Refresh interval in seconds (default: 5)",
+    )
+    doc_parser.add_argument(
+        "--fix", action="store_true",
+        help="Offer to install missing dependencies",
+    )
+
+    args = parser.parse_args()
+
+    # ── Dispatch ─────────────────────────────────────────────────────
+    if args.interactive or args.command in (None, "tui"):
+        from modules.tui import run_tui
+        run_tui(args)
+    elif args.command == "gdb":
+        from modules.gdb_debug import cmd_gdb
+        cmd_gdb(args)
+    elif args.command == "trace":
+        from modules.ftrace import cmd_trace
+        cmd_trace(args)
+    elif args.command == "bpf":
+        from modules.bpf_trace import cmd_bpf
+        cmd_bpf(args)
+    elif args.command == "perf":
+        from modules.perf_profile import cmd_perf
+        cmd_perf(args)
+    elif args.command == "vm":
+        from modules.vm_manager import cmd_vm
+        cmd_vm(args)
+    elif args.command == "status":
+        from modules.status import cmd_status
+        cmd_status(args)
+    elif args.command == "doctor":
+        from modules.doctor import cmd_doctor
+        cmd_doctor(args)
+    elif args.command == "install-deps":
+        from modules.install_deps import cmd_install_deps
+        cmd_install_deps(args)
+    elif args.command == "help":
+        cmd_help()
+    elif args.command == "top":
+        from modules.top import cmd_top
+        cmd_top(args)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
